@@ -1,0 +1,10 @@
+.git
+.gitignore
+target
+target-linux
+tests
+.env
+*.log
+README.md
+Dockerfile
+.dockerignore
