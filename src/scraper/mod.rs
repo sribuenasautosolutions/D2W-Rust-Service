@@ -45,6 +45,16 @@ impl SelectedBy {
     }
 }
 
+/// Optional category/product metadata read from the Boodmo part page breadcrumb and header.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartMeta {
+    pub category: Option<String>,
+    pub subcategory: Option<String>,
+    pub part_type: Option<String>,
+    pub brand: Option<String>,
+    pub name: Option<String>,
+}
+
 /// What Boodmo says about a part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scrape {
@@ -53,6 +63,7 @@ pub enum Scrape {
         url: String,
         selected_by: SelectedBy,
         rows: Vec<CompatRow>,
+        meta: Option<PartMeta>,
     },
 }
 

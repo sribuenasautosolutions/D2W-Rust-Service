@@ -64,6 +64,7 @@ impl Scraper for FakeScraper {
                     url: PAGE.into(),
                     selected_by: SelectedBy::SearchMatch,
                     rows,
+                    meta: None,
                 })
             };
             match part_number {
@@ -169,6 +170,8 @@ impl Service {
             activity: activity.clone(),
             profile_root: profiles.clone(),
             max_concurrent_scrapes: concurrency,
+            min_scrape_delay: Duration::ZERO,
+            max_scrape_delay: Duration::ZERO,
             scrape_timeout,
             stop: stop.clone(),
             abort: abort.clone(),

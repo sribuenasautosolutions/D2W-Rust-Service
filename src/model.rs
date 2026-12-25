@@ -40,6 +40,16 @@ pub struct CallbackPayload {
     pub error_code: Option<ErrorCode>,
     /// Safe to show: never contains internal details.
     pub error_message: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subcategory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product_title: Option<String>,
 }
 
 impl CallbackPayload {
@@ -54,6 +64,11 @@ impl CallbackPayload {
             rows: Vec::new(),
             error_code: None,
             error_message: None,
+            category: None,
+            subcategory: None,
+            part_type: None,
+            brand_name: None,
+            product_title: None,
         };
         match outcome {
             Ok(Scrape::PartNotFound) => {
@@ -64,6 +79,7 @@ impl CallbackPayload {
                 url,
                 selected_by,
                 rows,
+                meta,
             }) => {
                 payload.status = if rows.is_empty() {
                     ResultStatus::NoData
@@ -73,6 +89,13 @@ impl CallbackPayload {
                 payload.source_url = Some(url);
                 payload.selected_by = Some(selected_by.code());
                 payload.rows = rows;
+                if let Some(meta) = meta {
+                    payload.category = meta.category;
+                    payload.subcategory = meta.subcategory;
+                    payload.part_type = meta.part_type;
+                    payload.brand_name = meta.brand;
+                    payload.product_title = meta.name;
+                }
             }
             Err(error) => {
                 payload.error_code = Some(error.code);
