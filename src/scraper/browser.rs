@@ -91,6 +91,18 @@ pub async fn run_script(
     let number = NUMBER.fetch_add(1, Ordering::Relaxed);
     let profile = profiles.join(format!("profile-{number}"));
 
+    let command = launch_command(&browser, config, &profile, url);
+    let mut process = BrowserProcess::start(command).code(
+        ErrorCode::BrowserStartFailed,
+        "Failed to start Chrome or Edge",
+    )?;
+
+    let result = use_browser(process.child(), &profile, ready_expression, script).await;
+    process.stop(Duration::from_secs(3)).await;
+    result
+}
+
+fn launch_command(browser: &Path, config: &BrowserConfig, profile: &Path, url: &str) -> Command {
     let mut command = Command::new(browser);
     if !config.headed {
         command.arg("--headless=new");
@@ -103,18 +115,20 @@ pub async fn run_script(
             "--remote-debugging-port=0",
         ])
         .arg(format!("--user-data-dir={}", profile.display()))
+        .args(proxy_argument(config))
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut process = BrowserProcess::start(command).code(
-        ErrorCode::BrowserStartFailed,
-        "Failed to start Chrome or Edge",
-    )?;
+    command
+}
 
-    let result = use_browser(process.child(), &profile, ready_expression, script).await;
-    process.stop(Duration::from_secs(3)).await;
-    result
+/// Nothing when no proxy is configured.
+fn proxy_argument(config: &BrowserConfig) -> Option<String> {
+    config
+        .tor_proxy
+        .as_ref()
+        .map(|proxy| format!("--proxy-server={proxy}"))
 }
 
 fn is_boodmo(url: &str) -> bool {
@@ -436,6 +450,46 @@ mod tests {
         assert!(!is_boodmo("file:///c:/"));
     }
 
+    #[test]
+    fn the_browser_gets_the_proxy_only_when_it_is_configured() {
+        let url = "https://boodmo.com/search/1/";
+        let common = [
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--remote-debugging-port=0",
+            "--user-data-dir=profile-0",
+        ];
+        let proxy = "--proxy-server=socks5://127.0.0.1:9050";
+        for (headed, tor_proxy, before, after) in [
+            (true, None, vec![], vec![url]),
+            (false, None, vec!["--headless=new"], vec![url]),
+            (
+                true,
+                Some("socks5://127.0.0.1:9050"),
+                vec![],
+                vec![proxy, url],
+            ),
+            (
+                false,
+                Some("socks5://127.0.0.1:9050"),
+                vec!["--headless=new"],
+                vec![proxy, url],
+            ),
+        ] {
+            let config = BrowserConfig {
+                executable: None,
+                headed,
+                profile_root: PathBuf::new(),
+                tor_proxy: tor_proxy.map(str::to_string),
+            };
+            let command =
+                launch_command(Path::new("browser"), &config, Path::new("profile-0"), url);
+            let arguments: Vec<_> = command.as_std().get_args().collect();
+            assert_eq!(arguments, [before, common.to_vec(), after].concat());
+        }
+    }
+
     /// A program that is no browser ends at once: the scrape fails instead of waiting, and leaves nothing behind.
     #[tokio::test]
     async fn a_browser_that_does_not_start_is_reported() {
@@ -448,6 +502,7 @@ mod tests {
             executable: Some(program.into()),
             headed: false,
             profile_root: std::env::temp_dir(),
+            tor_proxy: None,
         };
         let error = run_script(
             "https://boodmo.com/",

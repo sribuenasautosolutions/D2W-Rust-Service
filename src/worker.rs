@@ -190,3 +190,69 @@ fn span(request: &ScrapeRequest) -> tracing::Span {
         part_number = request.part_number
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{BrowserConfig, CallbackConfig};
+    use crate::scraper::BoodmoScraper;
+
+    /// The real scraper with a program that is no browser and ends at once: no page is opened and nothing is contacted.
+    #[tokio::test]
+    async fn a_browser_that_does_not_start_leaves_no_profile_behind() {
+        let program = if cfg!(windows) {
+            r"C:\Windows\System32\whoami.exe"
+        } else {
+            "/bin/true"
+        };
+        let profile_root =
+            std::env::temp_dir().join(format!("boodmo-worker-test-{}", std::process::id()));
+        let workers = Workers {
+            scraper: Arc::new(BoodmoScraper {
+                browser: BrowserConfig {
+                    executable: Some(program.into()),
+                    headed: false,
+                    profile_root: profile_root.clone(),
+                    tor_proxy: None,
+                },
+            }),
+            callback: CallbackSender::new(CallbackConfig {
+                secret: "callback-secret-for-tests".into(),
+                allowed_hosts: vec![],
+                timeout: Duration::from_secs(1),
+                max_attempts: 1,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+            })
+            .unwrap(),
+            activity: Arc::default(),
+            profile_root: profile_root.clone(),
+            max_concurrent_scrapes: 1,
+            min_scrape_delay: Duration::ZERO,
+            max_scrape_delay: Duration::ZERO,
+            scrape_timeout: Duration::from_secs(30),
+            stop: CancellationToken::new(),
+            abort: CancellationToken::new(),
+        };
+        let request = ScrapeRequest {
+            request_id: "failed-start".into(),
+            part_number: "LOCAL-TEST".into(),
+            callback_url: "http://127.0.0.1/unused".into(),
+        };
+        // What a browser can have written before it ended, and the profile of another request.
+        let mine = profile_root.join(format!("{REQUEST_PREFIX}failed-start"));
+        let other = profile_root.join(format!("{REQUEST_PREFIX}other"));
+        for folder in [&mine, &other] {
+            std::fs::create_dir_all(folder.join("profile-0")).unwrap();
+            std::fs::write(folder.join("profile-0").join("Preferences"), "{}").unwrap();
+        }
+
+        let error = workers.scrape(&request).await.unwrap_err();
+        let (mine_left, other_left) = (mine.exists(), other.exists());
+        std::fs::remove_dir_all(&profile_root).unwrap();
+
+        assert_eq!(error.code, ErrorCode::BrowserStartFailed, "{error}");
+        assert!(!mine_left, "the profile of the failed request");
+        assert!(other_left, "the profile of another request");
+    }
+}

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
+use url::Url;
 
 /// No Debug on purpose: it holds the secrets.
 #[derive(Clone)]
@@ -39,6 +40,8 @@ pub struct BrowserConfig {
     pub headed: bool,
     /// The folder of the temporary browser profiles. Used by this service alone.
     pub profile_root: PathBuf,
+    /// The Tor SOCKS5 proxy of the browser. None: the browser connects as it does by default.
+    pub tor_proxy: Option<String>,
 }
 
 impl Config {
@@ -88,6 +91,13 @@ impl Config {
                 "BOODMO_CHROME does not point to a browser executable"
             );
         }
+        let tor_proxy = read("BOODMO_TOR_PROXY");
+        if let Some(proxy) = &tor_proxy {
+            ensure!(
+                is_socks5_address(proxy),
+                "BOODMO_TOR_PROXY must look like socks5://127.0.0.1:9050"
+            );
+        }
 
         Ok(Self {
             host: read("BOODMO_API_HOST").unwrap_or_else(|| "127.0.0.1".into()),
@@ -127,9 +137,25 @@ impl Config {
                 profile_root: read("BOODMO_PROFILE_DIR")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| std::env::temp_dir().join("d2w-boodmo-profiles")),
+                tor_proxy,
             },
         })
     }
+}
+
+/// Only socks5://host:port. The browser cannot use an address with anything more, such as a user name or a path.
+fn is_socks5_address(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port()) else {
+        return false;
+    };
+    let known_characters = |c: char| c.is_ascii_alphanumeric() || ".-_:[]".contains(c);
+    port != 0
+        && !host.is_empty()
+        && host.chars().all(known_characters)
+        && value.eq_ignore_ascii_case(&format!("socks5://{host}:{port}"))
 }
 
 fn parse<T: FromStr>(name: &str, value: Option<String>, default: T) -> Result<T> {
@@ -180,5 +206,41 @@ mod tests {
         assert!(with("BOODMO_MAX_CONCURRENT_SCRAPES", "0").is_err());
         assert!(with("BOODMO_QUEUE_CAPACITY", "many").is_err());
         assert!(with("BOODMO_CHROME", "/no/such/browser").is_err());
+    }
+
+    #[test]
+    fn the_tor_proxy_is_optional_and_must_be_a_socks5_address() {
+        let proxy = |value| with("BOODMO_TOR_PROXY", value).map(|config| config.browser.tor_proxy);
+        assert_eq!(with("", "").unwrap().browser.tor_proxy, None);
+        assert_eq!(proxy("  ").unwrap(), None);
+        for value in [
+            "socks5://127.0.0.1:9050",
+            "SOCKS5://127.0.0.1:9050",
+            "socks5://localhost:9050",
+            "socks5://tor-proxy:9050",
+            "socks5://[::1]:9050",
+        ] {
+            assert_eq!(proxy(value).unwrap().as_deref(), Some(value));
+        }
+        for value in [
+            "127.0.0.1:9050",
+            "http://127.0.0.1:9050",
+            "socks5h://127.0.0.1:9050",
+            "socks5://127.0.0.1",
+            "socks5://:9050",
+            "socks5://127.0.0.1:0",
+            "socks5://127.0.0.1:65536",
+            "socks5://user:password@127.0.0.1:9050",
+            "socks5://user@127.0.0.1:9050",
+            "socks5://127.0.0.1:9050/",
+            "socks5://127.0.0.1:9050/path",
+            "socks5://127.0.0.1:9050?query",
+            "socks5://127.0.0.1:9050#fragment",
+            "socks5://127.0.0.1:9050,direct://",
+            "socks5://first,second:9050",
+            "socks5://127.0.0.1:90\t50",
+        ] {
+            assert!(proxy(value).is_err(), "{value}");
+        }
     }
 }

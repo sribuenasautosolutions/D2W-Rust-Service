@@ -31,6 +31,8 @@ const PAGE: &str = "https://boodmo.com/catalog/part-pump-1/";
 /// Answers by part number, and counts how many scrapes run at once. A scrape of "WAIT…" needs a permit of `gate`.
 struct FakeScraper {
     gate: Semaphore,
+    /// How often it was called, counted before anything else happens.
+    calls: AtomicUsize,
     running: AtomicUsize,
     most_running: AtomicUsize,
     dropped: Arc<AtomicUsize>,
@@ -50,6 +52,7 @@ impl Scraper for FakeScraper {
         part_number: &'a str,
         profiles: &'a Path,
     ) -> BoxFuture<'a, Result<Scrape, ScrapeError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             let _dropped = CountDrop(self.dropped.clone());
             std::fs::create_dir_all(profiles.join("profile-0")).unwrap();
@@ -145,6 +148,7 @@ impl Service {
             + "/callback";
         let scraper = Arc::new(FakeScraper {
             gate: Semaphore::new(0),
+            calls: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
             most_running: AtomicUsize::new(0),
             dropped: Arc::default(),
@@ -213,6 +217,27 @@ impl Service {
     async fn scrape(&self, id: &str, part: &str) -> reqwest::Response {
         let body = json!({"requestId": id, "partNumber": part, "callbackUrl": self.callback_url});
         self.post(Some(API_SECRET), body.to_string()).await
+    }
+
+    /// Like `post`, with exactly this Authorization header.
+    async fn post_as(&self, authorization: &str, body: &str) -> reqwest::Response {
+        self.http
+            .post(format!("{}/api/v1/scrapes", self.url))
+            .header("Content-Type", "application/json")
+            .header("Authorization", authorization)
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// For a service with one worker that got only refused requests so far. The queue keeps its order, so a refused
+    /// request that was queued by mistake is scraped before this last, good one.
+    async fn assert_nothing_was_scraped(&self) {
+        assert_eq!(self.scrape("last", "LAST").await.status(), 202);
+        let callbacks = self.wait_for_callbacks(1).await;
+        assert_eq!(callbacks[0]["requestId"], "last");
+        assert_eq!(self.scraper.calls.load(Ordering::SeqCst), 1);
     }
 
     async fn health(&self) -> Value {
@@ -358,6 +383,81 @@ async fn requests_without_the_secret_or_with_invalid_input_are_refused() {
     assert_eq!(response.status(), 400);
     assert_eq!(service.health().await["queueDepth"], 0);
     assert!(service.callbacks().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_request_never_reaches_the_scraper() {
+    let service = Service::start(20, 1, LONG).await;
+    let good = json!({"requestId": "1", "partNumber": "A1", "callbackUrl": service.callback_url});
+    for secret in [None, Some(""), Some("wrong")] {
+        let response = service.post(secret, good.to_string()).await;
+        assert_eq!(response.status(), 401);
+    }
+    for (field, value) in [
+        ("requestId", "../../x"),
+        ("partNumber", "-/-"),
+        ("callbackUrl", "not a url"),
+        ("callbackUrl", "http://evil.example/"),
+    ] {
+        let mut body = good.clone();
+        body[field] = json!(value);
+        let response = service.post(Some(API_SECRET), body.to_string()).await;
+        assert_eq!(response.status(), 400, "{field} = {value}");
+    }
+    service.assert_nothing_was_scraped().await;
+}
+
+#[tokio::test]
+async fn a_callback_host_that_only_looks_allowed_is_refused() {
+    let service = Service::start(20, 1, LONG).await;
+    for url in [
+        "http://127.0.0.1.evil.example/callback",
+        "http://evil.example.127.0.0.1.example/callback",
+        "http://127.0.0.1-evil.example/callback",
+        "http://127.0.0.10/callback",
+        "http://evil.example/127.0.0.1",
+        "http://evil.example/?host=127.0.0.1",
+        "http://evil.example/#127.0.0.1",
+    ] {
+        let body = json!({"requestId": "1", "partNumber": "A1", "callbackUrl": url});
+        let response = service.post(Some(API_SECRET), body.to_string()).await;
+        assert_eq!(response.status(), 400, "{url}");
+        // The reason too: the address itself is valid, only its host is not allowed.
+        let answer = response.text().await.unwrap();
+        assert!(answer.contains("host of callbackUrl"), "{url}: {answer}");
+    }
+    service.assert_nothing_was_scraped().await;
+}
+
+#[tokio::test]
+async fn only_the_exact_bearer_secret_is_accepted_and_it_is_checked_before_the_body() {
+    let service = Service::start(20, 1, LONG).await;
+    let good = json!({"requestId": "1", "partNumber": "A1", "callbackUrl": service.callback_url});
+    let good = good.to_string();
+    let shorter = &API_SECRET[..API_SECRET.len() - 1];
+    for authorization in [
+        format!("Basic {API_SECRET}"),
+        API_SECRET.to_string(),
+        format!("Bearer{API_SECRET}"),
+        format!("Bearer {API_SECRET}x"),
+        format!("Bearer x{API_SECRET}"),
+        format!("Bearer {shorter}"),
+        format!("Bearer {shorter}x"),
+        format!("Bearer {}", API_SECRET.to_uppercase()),
+        format!("Bearer {CALLBACK_SECRET}"),
+    ] {
+        // With a body that is refused too, the answer is still 401.
+        for body in [good.as_str(), "{", "{}"] {
+            let response = service.post_as(&authorization, body).await;
+            assert_eq!(response.status(), 401, "{authorization} with {body}");
+        }
+    }
+    // The same bodies with the right secret: now they are read.
+    for body in ["{", "{}"] {
+        let response = service.post_as(&format!("Bearer {API_SECRET}"), body).await;
+        assert_eq!(response.status(), 400, "{body}");
+    }
+    service.assert_nothing_was_scraped().await;
 }
 
 #[tokio::test]
