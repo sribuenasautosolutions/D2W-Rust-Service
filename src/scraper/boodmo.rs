@@ -1,7 +1,7 @@
 //! Finds a part on boodmo.com and reads its compatibility list.
 
 use super::browser::run_script;
-use super::{CompatRow, Scrape, SelectedBy};
+use super::{CompatRow, PartMeta, Scrape, SelectedBy};
 use crate::config::BrowserConfig;
 use crate::error::{ErrorCode, ScrapeError, WithCode};
 use regex::Regex;
@@ -34,16 +34,24 @@ pub async fn scrape(
 ) -> Result<Scrape, ScrapeError> {
     match search_part(part_number, browser, profiles).await? {
         SearchOutcome::Found { url, selected_by } => {
-            let rows = fetch_part_page(&url, part_number, browser, profiles).await?;
+            let (rows, meta) = fetch_part_page(&url, part_number, browser, profiles).await?;
             Ok(Scrape::Page {
                 url,
                 selected_by,
                 rows,
+                meta,
             })
         }
-        SearchOutcome::NotFound { count } => {
-            info!(?count, "Boodmo has no catalog part for this number");
+        SearchOutcome::NotFound { count: Some(count) } => {
+            info!(count, "Boodmo has no catalog part for this number");
             Ok(Scrape::PartNotFound)
+        }
+        SearchOutcome::NotFound { count: None } => {
+            warn!("Boodmo search page returned no result count; treating as failed scrape rather than part not found");
+            Err(ScrapeError::new(
+                ErrorCode::ScrapeFailed,
+                "Boodmo search page did not finish rendering results",
+            ))
         }
     }
 }
@@ -175,10 +183,12 @@ async fn search_part(
             const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
             setValue.call(input, {part_number_json});
             input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            input.dispatchEvent(new Event('change', {{ bubbles: true }}));
             input.form.requestSubmit();
             for (let i = 0; i < 100; i++) {{
                 if (location.pathname.includes('/catalog/part-')
                     || document.querySelectorAll('a[href*="/catalog/part-"]').length > 0) {{
+                    await new Promise(resolve => setTimeout(resolve, 800));
                     break;
                 }}
                 await new Promise(resolve => setTimeout(resolve, 200));
@@ -206,7 +216,14 @@ async fn search_part(
         ErrorCode::ScrapeFailed,
         "Failed to parse Boodmo search results",
     )?;
-    Ok(choose_result(page, pn))
+    let links_count = page.links.len();
+    let heading_debug = page.heading.clone();
+    let url_debug = page.current_url.clone();
+    let outcome = choose_result(page, pn);
+    if matches!(outcome, SearchOutcome::NotFound { .. }) {
+        info!(heading = heading_debug, links_count, current_url = url_debug, "Boodmo search yielded no matching part");
+    }
+    Ok(outcome)
 }
 
 fn choose_result(page: SearchResultPage, pn: &str) -> SearchOutcome {
@@ -275,20 +292,48 @@ struct RenderedMake {
 struct RenderedPage {
     section_found: bool,
     makes: Vec<RenderedMake>,
+    #[serde(default)]
+    breadcrumbs: Vec<String>,
+    #[serde(default)]
+    product_title: Option<String>,
+    #[serde(default)]
+    brand_name: Option<String>,
 }
 
-/// Opens a catalog part page and reads every row of its compatibility section.
+/// Opens a catalog part page and reads its category breadcrumb metadata and compatibility list.
 async fn fetch_part_page(
     url: &str,
     part_number: &str,
     browser: &BrowserConfig,
     profiles: &Path,
-) -> Result<Vec<CompatRow>, ScrapeError> {
-    info!(url, "reading the compatibility list");
+) -> Result<(Vec<CompatRow>, Option<PartMeta>), ScrapeError> {
+    info!(url, "reading the part metadata and compatibility list");
     let script = r#"(async () => {
+        const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+        const readMeta = () => {
+            const breadcrumbs = Array.from(document.querySelectorAll('ul.breadcrumbs a[href^="/catalog/"]'))
+                .filter(a => {
+                    try {
+                        const path = new URL(a.href, location.origin).pathname.replace(/\/+$/, '');
+                        return path !== '/catalog' && !path.startsWith('/catalog/part-');
+                    } catch (_) {
+                        return false;
+                    }
+                })
+                .map(a => clean(a.innerText || a.textContent))
+                .filter(Boolean);
+            const titleEl = document.querySelector('h2.part-info__name, .part-info h2, main h2, h1');
+            const brandEl = document.querySelector('.part-info__brand a, .part-info__brand, [class*="part-info"] a[href*="/brands/"], a[href*="/brands/"]');
+            return {
+                breadcrumbs,
+                product_title: clean(titleEl?.innerText || titleEl?.textContent) || null,
+                brand_name: clean(brandEl?.innerText || brandEl?.textContent) || null
+            };
+        };
         const result = (sectionFound, makes) => JSON.stringify({
             section_found: sectionFound,
-            makes
+            makes,
+            ...readMeta()
         });
         const viewCompatibility = Array.from(document.querySelectorAll('a, button, [role="button"]'))
             .find(element => /^view compatibility$/i.test((element.innerText || element.textContent || '').trim()));
@@ -335,7 +380,40 @@ async fn fetch_part_page(
     if !page.section_found {
         warn!(url, "the part page has no compatibility section");
     }
-    parse_part_page(page, url, part_number)
+    let meta = extract_part_meta(&page);
+    let rows = parse_part_page(page, url, part_number)?;
+    Ok((rows, meta))
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_part_meta(page: &RenderedPage) -> Option<PartMeta> {
+    let crumbs: Vec<String> = page
+        .breadcrumbs
+        .iter()
+        .filter_map(|c| non_empty(Some(c)))
+        .collect();
+    let meta = PartMeta {
+        category: crumbs.first().cloned(),
+        subcategory: crumbs.get(1).cloned(),
+        part_type: crumbs.get(2).cloned(),
+        brand: non_empty(page.brand_name.as_deref()),
+        name: non_empty(page.product_title.as_deref()),
+    };
+    if meta.category.is_none()
+        && meta.subcategory.is_none()
+        && meta.part_type.is_none()
+        && meta.brand.is_none()
+        && meta.name.is_none()
+    {
+        None
+    } else {
+        Some(meta)
+    }
 }
 
 fn parse_part_page(
@@ -445,7 +523,38 @@ mod tests {
                     .into(),
                 incomplete,
             }],
+            breadcrumbs: vec![
+                "Suspension and Arms".into(),
+                "Stabilizer Components".into(),
+                "Stabilizer Bush".into(),
+            ],
+            product_title: Some("  RUBBER   BUSH  ".into()),
+            brand_name: Some("VAG (VW, AUDI, SKODA)".into()),
         }
+    }
+
+    #[test]
+    fn part_meta_extracts_three_level_breadcrumb_brand_and_name() {
+        let meta = extract_part_meta(&page("MARUTI SUZUKI (1)", false)).unwrap();
+        assert_eq!(
+            meta,
+            PartMeta {
+                category: Some("Suspension and Arms".into()),
+                subcategory: Some("Stabilizer Components".into()),
+                part_type: Some("Stabilizer Bush".into()),
+                brand: Some("VAG (VW, AUDI, SKODA)".into()),
+                name: Some("RUBBER BUSH".into()),
+            }
+        );
+
+        let empty = RenderedPage {
+            section_found: false,
+            makes: vec![],
+            breadcrumbs: vec![],
+            product_title: Some("   ".into()),
+            brand_name: None,
+        };
+        assert_eq!(extract_part_meta(&empty), None);
     }
 
     #[test]

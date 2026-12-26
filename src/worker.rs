@@ -11,7 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -46,6 +46,8 @@ pub struct Workers {
     pub activity: Arc<Activity>,
     pub profile_root: PathBuf,
     pub max_concurrent_scrapes: usize,
+    pub min_scrape_delay: Duration,
+    pub max_scrape_delay: Duration,
     pub scrape_timeout: Duration,
     /// No new scrape is started, and waiting requests are reported as failed.
     pub stop: CancellationToken,
@@ -90,11 +92,30 @@ impl Workers {
     async fn handle(self: Arc<Self>, accepted: AcceptedRequest, permit: OwnedSemaphorePermit) {
         let outcome = {
             let _counted = Counted::new(&self.activity.scraping);
-            self.scrape(&accepted.request).await
+            if !self.wait_pacing_delay().await {
+                Err(stopping())
+            } else {
+                self.scrape(&accepted.request).await
+            }
         };
         // Sending can take minutes when Java is away. The next scrape does not wait for that.
         drop(permit);
         self.report(accepted, outcome).await;
+    }
+
+    /// Sleeps a bounded random delay between scrapes to avoid bursting requests against Boodmo.
+    /// Returns false if shutdown was requested during the sleep.
+    async fn wait_pacing_delay(&self) -> bool {
+        let delay = pick_delay(self.min_scrape_delay, self.max_scrape_delay);
+        if delay.is_zero() {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => false,
+            _ = self.abort.cancelled() => false,
+            _ = tokio::time::sleep(delay) => true,
+        }
     }
 
     /// Never waits longer than the scrape timeout, and leaves no browser and no profile behind.
@@ -138,6 +159,24 @@ impl Workers {
             .deliver(&accepted.request.callback_url, &payload)
             .await;
     }
+}
+
+fn pick_delay(min: Duration, max: Duration) -> Duration {
+    if max.is_zero() || max < min {
+        return Duration::ZERO;
+    }
+    if min == max {
+        return min;
+    }
+    let span_ms = (max - min).as_millis() as u64;
+    if span_ms == 0 {
+        return min;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64;
+    min + Duration::from_millis(nanos % (span_ms + 1))
 }
 
 fn stopping() -> ScrapeError {

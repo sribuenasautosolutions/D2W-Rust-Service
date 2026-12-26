@@ -13,6 +13,8 @@ pub struct Config {
     pub api_secret: String,
     pub queue_capacity: usize,
     pub max_concurrent_scrapes: usize,
+    pub min_scrape_delay: Duration,
+    pub max_scrape_delay: Duration,
     pub scrape_timeout: Duration,
     pub shutdown_grace: Duration,
     pub callback: CallbackConfig,
@@ -71,6 +73,14 @@ impl Config {
             api_secret != callback_secret,
             "BOODMO_API_SECRET and BOODMO_CALLBACK_SECRET must be different"
         );
+        let min_scrape_delay =
+            Duration::from_millis(parse("BOODMO_MIN_DELAY_MS", read("BOODMO_MIN_DELAY_MS"), 3_000)?);
+        let max_scrape_delay =
+            Duration::from_millis(parse("BOODMO_MAX_DELAY_MS", read("BOODMO_MAX_DELAY_MS"), 8_000)?);
+        ensure!(
+            min_scrape_delay <= max_scrape_delay,
+            "BOODMO_MIN_DELAY_MS must be less than or equal to BOODMO_MAX_DELAY_MS"
+        );
         let executable = read("BOODMO_CHROME").map(PathBuf::from);
         if let Some(path) = &executable {
             ensure!(
@@ -90,6 +100,8 @@ impl Config {
                 read("BOODMO_MAX_CONCURRENT_SCRAPES"),
                 2,
             )? as usize,
+            min_scrape_delay,
+            max_scrape_delay,
             scrape_timeout: seconds("BOODMO_SCRAPE_TIMEOUT_SECONDS", 300)?,
             shutdown_grace: seconds("BOODMO_SHUTDOWN_GRACE_SECONDS", 30)?,
             callback: CallbackConfig {
