@@ -52,6 +52,8 @@ async fn main() -> Result<()> {
         activity: activity.clone(),
         profile_root: config.browser.profile_root.clone(),
         max_concurrent_scrapes: config.max_concurrent_scrapes,
+        min_scrape_delay: config.min_scrape_delay,
+        max_scrape_delay: config.max_scrape_delay,
         scrape_timeout: config.scrape_timeout,
         stop: stop.clone(),
         abort: abort.clone(),
